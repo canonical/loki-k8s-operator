@@ -4,9 +4,11 @@
 import dataclasses
 import itertools
 import json
+from unittest.mock import patch
 
 import pytest
 from charms.loki_k8s.v1.loki_push_api import LogForwarder, _PebbleLogClient
+from ops import Container as Container_
 from ops import pebble
 from ops.charm import CharmBase
 from ops.testing import Context
@@ -282,3 +284,62 @@ def test_url_still_forwarded_once_when_target_owner_departs(log_forwarder_contex
     assert targets.get("otelcol/2", {}).get("services") != ["all"]
     # AND the URL is still forwarded to exactly once
     assert _enabled_locations(state_out) == [INGRESS_URL]
+
+
+def _run_counting_add_layer(context: Context, event, state: State):
+    with patch.object(
+        Container_, "add_layer", autospec=True, side_effect=Container_.add_layer
+    ) as add_layer:
+        state_out = context.run(event, state)
+    return state_out, add_layer.call_count
+
+
+def test_unchanged_endpoints_do_not_add_a_layer(log_forwarder_context):
+    """Pebble < 1.33 re-sends its whole log buffer on every add_layer, even an identical one."""
+    # GIVEN log forwarding already configured, including disabled duplicate targets
+    relation = Relation(
+        "logging",
+        remote_app_name="otelcol",
+        remote_units_data={i: _unit_data(INGRESS_URL) for i in range(3)},
+    )
+    container = Container(
+        "consumer", can_connect=True, layers={"consumer-log-forwarding": _triplicated_layer()}
+    )
+    state = State(relations=[relation], containers=[container])
+    state, _ = _run_counting_add_layer(
+        log_forwarder_context, log_forwarder_context.on.relation_changed(relation), state
+    )
+    plan_before = _log_targets(state)
+
+    # WHEN the endpoints are reconciled again, unchanged
+    for event in (
+        log_forwarder_context.on.relation_changed(relation),
+        log_forwarder_context.on.pebble_ready(state.get_container("consumer")),
+    ):
+        state, add_layer_calls = _run_counting_add_layer(log_forwarder_context, event, state)
+
+        # THEN no layer is added and the plan is unchanged
+        assert add_layer_calls == 0
+        assert _log_targets(state) == plan_before
+
+
+def test_changed_endpoint_updates_log_target(log_forwarder_context):
+    # GIVEN log forwarding already configured
+    relation = Relation(
+        "logging", remote_app_name="otelcol", remote_units_data={0: _unit_data(INGRESS_URL)}
+    )
+    state = State(relations=[relation], containers=[Container("consumer", can_connect=True)])
+    state = log_forwarder_context.run(log_forwarder_context.on.relation_changed(relation), state)
+
+    # WHEN the remote unit publishes a new URL
+    new_url = "http://10.0.0.2:3500/loki/api/v1/push"
+    relation = dataclasses.replace(relation, remote_units_data={0: _unit_data(new_url)})
+    state = dataclasses.replace(state, relations=[relation])
+    state_out, add_layer_calls = _run_counting_add_layer(
+        log_forwarder_context, log_forwarder_context.on.relation_changed(relation), state
+    )
+
+    # THEN the target is updated
+    assert add_layer_calls == 1
+    assert _log_targets(state_out)["otelcol/0"]["location"] == new_url
+    assert _enabled_locations(state_out) == [new_url]

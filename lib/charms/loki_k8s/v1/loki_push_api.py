@@ -2649,6 +2649,41 @@ class _PebbleLogClient:
         return {unit_name: url for url, unit_name in names_by_url.items()}
 
     @staticmethod
+    def _normalize_log_target(target: Dict) -> Dict:
+        """Extract the fields of a log target that affect forwarding, with defaults filled in.
+
+        ops omits empty fields when serializing log targets, and the "override" of a target
+        in the combined plan does not affect what gets forwarded, so it is ignored.
+        """
+        return {
+            "type": target.get("type") or "",
+            "location": target.get("location") or "",
+            "services": list(target.get("services") or []),
+            "labels": dict(target.get("labels") or {}),
+        }
+
+    @staticmethod
+    def _add_log_targets(container: Container, log_targets: Dict[str, Dict]):
+        """Add the log targets that differ from the Pebble plan, if any.
+
+        Adding a layer, even an identical one, makes Pebble < 1.33 re-send the logs it
+        buffered to every log target (canonical/pebble#1081), so no-op layers are skipped.
+        """
+        current_targets = container.get_plan().to_dict().get("log-targets", {})
+        changed_targets = {
+            name: target
+            for name, target in log_targets.items()
+            if name not in current_targets
+            or _PebbleLogClient._normalize_log_target(current_targets[name])  # pyright: ignore
+            != _PebbleLogClient._normalize_log_target(target)
+        }
+        if not changed_targets:
+            return
+
+        layer = Layer({"log-targets": changed_targets})  # pyright: ignore
+        container.add_layer(f"{container.name}-log-forwarding", layer, combine=True)
+
+    @staticmethod
     def disable_inactive_endpoints(
         container: Container, active_endpoints: Dict[str, str], topology: JujuTopology
     ):
@@ -2661,22 +2696,22 @@ class _PebbleLogClient:
             return
 
         active_endpoints = _PebbleLogClient._dedupe_endpoints(active_endpoints)
+        inactive_targets = {}
         for unit_name, target in pebble_layer.items():
             # If the layer is a disabled log forwarding endpoint, skip it
             if "-all" in target["services"]:  # pyright: ignore
                 continue
 
             if unit_name not in active_endpoints:
-                layer = Layer(
-                    {  # pyright: ignore
-                        "log-targets": _PebbleLogClient._build_log_targets(
-                            loki_endpoints={unit_name: "(removed)"},
-                            topology=topology,
-                            enable=False,
-                        )
-                    }
+                inactive_targets.update(
+                    _PebbleLogClient._build_log_targets(
+                        loki_endpoints={unit_name: "(removed)"},
+                        topology=topology,
+                        enable=False,
+                    )
                 )
-                container.add_layer(f"{container.name}-log-forwarding", layer=layer, combine=True)
+
+        _PebbleLogClient._add_log_targets(container, inactive_targets)
 
     @staticmethod
     def enable_endpoints(
@@ -2686,16 +2721,14 @@ class _PebbleLogClient:
 
         Endpoints sharing the same URL get a single log target.
         """
-        layer = Layer(
-            {  # pyright: ignore
-                "log-targets": _PebbleLogClient._build_log_targets(
-                    loki_endpoints=_PebbleLogClient._dedupe_endpoints(active_endpoints),
-                    topology=topology,
-                    enable=True,
-                )
-            }
+        _PebbleLogClient._add_log_targets(
+            container,
+            _PebbleLogClient._build_log_targets(
+                loki_endpoints=_PebbleLogClient._dedupe_endpoints(active_endpoints),
+                topology=topology,
+                enable=True,
+            ),
         )
-        container.add_layer(f"{container.name}-log-forwarding", layer, combine=True)
 
 
 class LogForwarder(ConsumerBase):
