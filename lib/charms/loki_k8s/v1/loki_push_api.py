@@ -395,7 +395,9 @@ requires:
 Once the LogForwader class is implemented in your charm and the relation (implementing the
 `loki_push_api` interface) is active and healthy, the library will inject a Pebble layer in
 each workload container the charm has access to, to configure Pebble's log forwarding
-feature and start sending logs to Loki.
+feature and start sending logs to Loki. Remote units publishing the same push URL (e.g. units
+behind an ingress) share a single log target, named after the lowest-numbered of those units,
+so that each log line is sent only once per URL.
 
 ## Alerting Rules
 
@@ -563,7 +565,7 @@ LIBAPI = 1
 
 # Increment this PATCH version before using `charmcraft publish-lib` or reset
 # to 0 if you are raising the major API version
-LIBPATCH = 35
+LIBPATCH = 36
 
 PYDEPS = ["cosl"]
 
@@ -2626,14 +2628,39 @@ class _PebbleLogClient:
         return targets
 
     @staticmethod
+    def _unit_sort_key(unit_name: str) -> Tuple[str, int, str]:
+        """Sort unit names naturally, so that e.g. "otelcol/2" comes before "otelcol/10"."""
+        app, _, number = unit_name.rpartition("/")
+        return (app, int(number) if number.isdigit() else -1, unit_name)
+
+    @staticmethod
+    def _dedupe_endpoints(loki_endpoints: Optional[Dict[str, str]]) -> Dict[str, str]:
+        """Keep a single entry per Loki URL.
+
+        Several remote units may publish the same URL (e.g. when they are behind an
+        ingress): having one log target per unit would push every log line once per unit
+        to the same URL. Each URL is kept under the name of the lowest-numbered unit
+        publishing it, so the name is deterministic and only changes when that unit leaves.
+        """
+        loki_endpoints = loki_endpoints or {}
+        names_by_url: Dict[str, str] = {}
+        for unit_name in sorted(loki_endpoints, key=_PebbleLogClient._unit_sort_key):
+            names_by_url.setdefault(loki_endpoints[unit_name], unit_name)
+        return {unit_name: url for url, unit_name in names_by_url.items()}
+
+    @staticmethod
     def disable_inactive_endpoints(
         container: Container, active_endpoints: Dict[str, str], topology: JujuTopology
     ):
-        """Disable forwarding for inactive endpoints by checking against the Pebble plan."""
+        """Disable forwarding for inactive endpoints by checking against the Pebble plan.
+
+        A target is inactive if its name is not in the (deduplicated) active endpoints.
+        """
         pebble_layer = container.get_plan().to_dict().get("log-targets", None)
         if not pebble_layer:
             return
 
+        active_endpoints = _PebbleLogClient._dedupe_endpoints(active_endpoints)
         for unit_name, target in pebble_layer.items():
             # If the layer is a disabled log forwarding endpoint, skip it
             if "-all" in target["services"]:  # pyright: ignore
@@ -2655,11 +2682,14 @@ class _PebbleLogClient:
     def enable_endpoints(
         container: Container, active_endpoints: Dict[str, str], topology: JujuTopology
     ):
-        """Enable forwarding for the specified Loki endpoints."""
+        """Enable forwarding for the specified Loki endpoints.
+
+        Endpoints sharing the same URL get a single log target.
+        """
         layer = Layer(
             {  # pyright: ignore
                 "log-targets": _PebbleLogClient._build_log_targets(
-                    loki_endpoints=active_endpoints,
+                    loki_endpoints=_PebbleLogClient._dedupe_endpoints(active_endpoints),
                     topology=topology,
                     enable=True,
                 )
