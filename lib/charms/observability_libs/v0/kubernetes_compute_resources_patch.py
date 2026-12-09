@@ -149,7 +149,7 @@ LIBAPI = 0
 
 # Increment this PATCH version before using `charmcraft publish-lib` or reset
 # to 0 if you are raising the major API version
-LIBPATCH = 9
+LIBPATCH = 10
 
 
 _Decimal = Union[Decimal, float, str, int]  # types that are potentially convertible to Decimal
@@ -352,7 +352,12 @@ class ResourcePatcher:
         self.namespace = namespace
         self.statefulset_name = statefulset_name
         self.container_name = container_name
-        self.client = Client()  # pyright: ignore
+        # Use trust_env=False so that the underlying httpx client ignores the proxy env
+        # vars (e.g. HTTP_PROXY/HTTPS_PROXY/NO_PROXY) that Juju sets from the model config.
+        # httpx does not support the CIDR notation Juju uses in no-proxy (e.g. 10.0.0.0/8),
+        # so requests to the Kubernetes API server would otherwise be routed through the
+        # proxy and fail. K8s API traffic is in-cluster and must never go through a proxy.
+        self.client = Client(trust_env=False)  # pyright: ignore
 
     def _patched_delta(self, resource_reqs: ResourceRequirements) -> StatefulSet:
         statefulset = self.client.get(
