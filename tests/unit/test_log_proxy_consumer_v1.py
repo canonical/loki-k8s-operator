@@ -25,6 +25,7 @@ The ``pebble_restart_checks_binary`` fixture (defined in
 reject service starts whose executable is absent.
 """
 
+import dataclasses
 import json
 import platform
 from hashlib import sha256
@@ -333,3 +334,36 @@ def test_restart_failure_on_set_up_container_does_not_error_the_unit(
     with consumer_context(consumer_context.on.update_status(), state_out) as mgr:
         assert mgr.charm._stored.promtail_digest_errors == 1
         assert mgr.charm._stored.endpoint_joined_events == 0
+
+
+@pytest.mark.parametrize(
+    "remote_units_data",
+    [
+        pytest.param(
+            {0: {"endpoint": json.dumps({"url": "http://loki:3100/loki/api/v1/push"})}},
+            id="clients-left-restart",
+        ),
+        pytest.param({0: {}}, id="no-clients-left-stop"),
+    ],
+)
+def test_relation_departed_without_promtail_service_does_not_error_the_unit(
+    consumer_context,
+    app_container,
+    log_proxy_relation,
+    remote_units_data,
+):
+    """Regression test for https://github.com/canonical/loki-k8s-operator/issues/695."""
+    # GIVEN promtail was never set up: there is no promtail service in the pebble plan
+    # AND a log-proxy relation whose remaining units do (or do not) still provide an endpoint
+    relation = dataclasses.replace(log_proxy_relation, remote_units_data=remote_units_data)
+    state = _base_state(app_container, relation)
+
+    # WHEN a remote unit departs the log-proxy relation
+    state_out = consumer_context.run(
+        consumer_context.on.relation_departed(relation, remote_unit=1, departing_unit=1),
+        state,
+    )
+
+    # THEN the hook completes, rather than failing with the APIError that Pebble raises when
+    # asked to restart or stop a service that does not exist
+    assert "promtail" not in _plan_service_names(state_out.get_container("app"))

@@ -563,7 +563,7 @@ LIBAPI = 1
 
 # Increment this PATCH version before using `charmcraft publish-lib` or reset
 # to 0 if you are raising the major API version
-LIBPATCH = 35
+LIBPATCH = 36
 
 PYDEPS = ["cosl"]
 
@@ -2018,6 +2018,12 @@ class LogProxyConsumer(ConsumerBase):
         """
         for container in self._containers.values():
             if not container.can_connect():
+                continue
+            if WORKLOAD_SERVICE_NAME not in container.get_plan().services:
+                # Promtail was never set up in this container, so there is nothing
+                # to reconfigure, restart or stop. Pebble raises an APIError for a
+                # service that does not exist, which would fail the hook
+                # (https://github.com/canonical/loki-k8s-operator/issues/695).
                 continue
             if not self._charm.model.relations[self._relation_name]:
                 container.stop(WORKLOAD_SERVICE_NAME)
