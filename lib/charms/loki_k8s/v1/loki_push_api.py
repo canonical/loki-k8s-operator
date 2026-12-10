@@ -397,6 +397,34 @@ Once the LogForwader class is implemented in your charm and the relation (implem
 each workload container the charm has access to, to configure Pebble's log forwarding
 feature and start sending logs to Loki.
 
+### Forwarding to a Loki that serves TLS
+
+Pebble builds a log target's client once, and loads the system CAs at its first https request.
+Log targets are therefore named after the URL they forward to, so that a Loki that moves from
+http to https gets a new target. If the charm installs the CAs for the workload itself (e.g.
+with `CertificateTransferRequires`), tell the `LogForwarder` where, so that it does not forward
+over https before the workload has a CA, and restarts Pebble if the CAs change afterwards:
+
+```python
+      self._log_forwarder = LogForwarder(
+          self,
+          relation_name="logging",
+          # Paths in the WORKLOAD container (not the charm container): the files or folders
+          # where your charm installs the CAs for the workload.
+          ca_paths=("/path/in/workload/to/ca.crt", "/path/in/workload/to/ca-folder"),
+          # The relations through which your charm receives those CAs.
+          ca_relations=("certificates", "receive-ca-cert"),
+          # Any path in the workload container that is wiped when the container restarts,
+          # e.g. next to the CAs.
+          trust_marker_path="/path/in/workload/.pebble-trust-sha",
+      )
+```
+
+After installing or removing CAs in the workload (and refreshing its trust store, if it needs
+it), call `self._log_forwarder.reconcile()`. If it returns `True`, Pebble was restarted: stop
+handling the event, as `pebble-ready` will bring the unit up to date. Restarting Pebble needs
+`sh` and `kill` in the workload image.
+
 ## Alerting Rules
 
 This charm library also supports gathering alerting rules from all related Loki client
@@ -530,7 +558,19 @@ from gzip import GzipFile
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, Final, List, Mapping, Optional, Tuple, Union, cast
+from typing import (
+    Any,
+    Dict,
+    Final,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+    cast,
+)
 from urllib import request
 from urllib.error import URLError
 
@@ -553,7 +593,7 @@ from ops.charm import (
 from ops.framework import BoundEvent, EventBase, EventSource, Object, ObjectEvents
 from ops.jujuversion import JujuVersion
 from ops.model import Container, ModelError, Relation
-from ops.pebble import APIError, ChangeError, Layer, PathError, ProtocolError
+from ops.pebble import APIError, ChangeError, FileType, Layer, PathError, ProtocolError
 
 # The unique Charmhub library identifier, never change it
 LIBID = "bf76f23cdd03464b877c52bd1d2f563e"
@@ -563,7 +603,7 @@ LIBAPI = 1
 
 # Increment this PATCH version before using `charmcraft publish-lib` or reset
 # to 0 if you are raising the major API version
-LIBPATCH = 35
+LIBPATCH = 36
 
 PYDEPS = ["cosl"]
 
@@ -2668,10 +2708,34 @@ class _PebbleLogClient:
         container.add_layer(f"{container.name}-log-forwarding", layer, combine=True)
 
 
+def _uses_https(urls: Iterable[str]) -> bool:
+    return any(url.startswith("https://") for url in urls)
+
+
 class LogForwarder(ConsumerBase):
     """Forward the standard outputs of all workloads operated by a charm to one or multiple Loki endpoints.
 
     This class implements Pebble log forwarding. Juju >= 3.4 is needed.
+
+    Pebble builds a log target's client once, and loads the system CAs at its first https
+    request. To keep forwarding working when a Loki endpoint's URL changes (e.g. http to https)
+    the log targets are named after their URL. To keep it working through changes of the CAs, the
+    optional arguments below make the forwarder wait for the workload's CA before forwarding over
+    https, and restart Pebble if the CAs change after it started to use https:
+
+    Args:
+        ca_paths: files or folders in the workload container where the charm installs the CAs
+            that the workload's Pebble should trust.
+        ca_relations: names of the charm's relations that deliver those CAs. An https endpoint
+            is not forwarded to while one of them is related but no CA is installed yet.
+        trust_marker_path: a path in the workload container where to record the CAs that Pebble
+            may have loaded. It must be wiped when the container restarts (e.g. next to the CAs).
+            Restarting Pebble needs `sh` and `kill` in the workload image, and the charm must call
+            `reconcile()` after it changes the CAs in the workload. Without `ca_paths` and
+            `trust_marker_path`, Pebble is never restarted.
+
+    ! Remove the workarounds in this class once these limits are fixed in the Pebble version
+    that Juju provides.
     """
 
     def __init__(
@@ -2684,6 +2748,9 @@ class LogForwarder(ConsumerBase):
         skip_alert_topology_labeling: bool = False,
         refresh_event: Optional[Union[BoundEvent, List[BoundEvent]]] = None,
         forward_alert_rules: bool = True,
+        ca_paths: Sequence[str] = (),
+        ca_relations: Sequence[str] = (),
+        trust_marker_path: Optional[str] = None,
     ):
         _PebbleLogClient.check_juju_version()
         super().__init__(
@@ -2696,6 +2763,9 @@ class LogForwarder(ConsumerBase):
         )
         self._charm = charm
         self._relation_name = relation_name
+        self._ca_paths = tuple(ca_paths)
+        self._ca_relations = tuple(ca_relations)
+        self._trust_marker_path = trust_marker_path
 
         on = self._charm.on[self._relation_name]
         self.framework.observe(on.relation_joined, self._update_logging)
@@ -2739,15 +2809,66 @@ class LogForwarder(ConsumerBase):
         self._handle_alert_rules(event.relation)
 
     def _retrieve_endpoints_from_relation(self) -> dict:
+        """Return the Loki endpoints of all relations, keyed by log target name.
+
+        A target is named after the remote unit and a hash of its URL. Pebble builds a log
+        target's client once, so a target whose URL changed would keep sending to the old one:
+        a new URL needs a new target. The target of the old URL is disabled as inactive.
+        """
         loki_endpoints = {}
 
         # Get the endpoints from relation data
         for relation in self._charm.model.relations[self._relation_name]:
             loki_endpoints.update(self._fetch_endpoints(relation))
 
-        return loki_endpoints
+        return {
+            f"{unit}-{sha256(url.encode()).hexdigest()[:8]}": url
+            for unit, url in loki_endpoints.items()
+        }
 
     def _update_endpoints(self, container: Container, loki_endpoints: dict):
+        self._sync_container(container, loki_endpoints, restart_if_stale=False)
+
+    def reconcile(self) -> bool:
+        """Update the log targets of every reachable container to the current endpoints.
+
+        Call this after changing the CAs installed in the workload (see `ca_paths`): https
+        endpoints are forwarded to only once the workload has a CA, and Pebble is restarted if
+        the CAs changed after its first https request.
+
+        Returns:
+            Whether the Pebble of any container was restarted, in which case that container is
+            going away and `pebble-ready` will fire again.
+        """
+        loki_endpoints = self._retrieve_endpoints_from_relation()
+        restarted = False
+        for container in self._charm.unit.containers.values():
+            if container.can_connect():
+                restarted |= self._sync_container(container, loki_endpoints, restart_if_stale=True)
+        return restarted
+
+    def _sync_container(
+        self, container: Container, loki_endpoints: dict, restart_if_stale: bool
+    ) -> bool:
+        """Apply the endpoints to a container; return whether its Pebble was restarted."""
+        loki_endpoints = self._without_endpoints_awaiting_ca(container, loki_endpoints)
+        marker = None
+        if self._tracks_trust and _uses_https(loki_endpoints.values()):
+            marker = self._read_trust_marker(container)
+            if restart_if_stale and marker is not None and marker != self._trust_hash(container):
+                self._restart_pebble(container)
+                return True
+
+        self._apply_endpoints(container, loki_endpoints)
+
+        # From now on this Pebble may have made an https request, and so cached its CA pool.
+        if self._tracks_trust and marker is None and _uses_https(loki_endpoints.values()):
+            container.push(
+                cast(str, self._trust_marker_path), self._trust_hash(container), make_dirs=True
+            )
+        return False
+
+    def _apply_endpoints(self, container: Container, loki_endpoints: dict):
         _PebbleLogClient.disable_inactive_endpoints(
             container=container,
             active_endpoints=loki_endpoints,
@@ -2756,6 +2877,66 @@ class LogForwarder(ConsumerBase):
         _PebbleLogClient.enable_endpoints(
             container=container, active_endpoints=loki_endpoints, topology=self.topology
         )
+
+    @property
+    def _tracks_trust(self) -> bool:
+        return bool(self._ca_paths and self._trust_marker_path)
+
+    def _without_endpoints_awaiting_ca(self, container: Container, loki_endpoints: dict) -> dict:
+        """Drop the https endpoints if a CA is expected through a relation but is not there yet.
+
+        Without such a relation, an https endpoint is verified against the system CAs only
+        (e.g. a Loki with a public CA), and there is nothing to wait for.
+        """
+        https_targets = [
+            name for name, url in loki_endpoints.items() if url.startswith("https://")
+        ]
+        if not https_targets:
+            return loki_endpoints
+        expects_ca = any(self._charm.model.relations[name] for name in self._ca_relations)
+        if not expects_ca or self._ca_files(container):
+            return loki_endpoints
+        for name in https_targets:
+            logger.warning(
+                "Not forwarding logs to %s yet: the workload has no CA to verify it with", name
+            )
+        return {n: url for n, url in loki_endpoints.items() if n not in https_targets}
+
+    def _ca_files(self, container: Container) -> List[str]:
+        """The CA files in the workload: one Pebble call per path, none if it does not exist."""
+        files: List[str] = []
+        for path in self._ca_paths:
+            try:
+                # For a file, this lists the file itself; for a folder, its entries.
+                entries = container.list_files(path)
+            except (PathError, APIError):
+                continue
+            files.extend(entry.path for entry in entries if entry.type == FileType.FILE)
+        return files
+
+    def _trust_hash(self, container: Container) -> str:
+        """Hash of the CAs installed at `ca_paths` in the workload.
+
+        It covers the certificates' content only, sorted: a charm may number received CAs from
+        an unordered set, so the same CAs can come out under different file names between hooks.
+        """
+        certs = sorted(container.pull(path).read() for path in self._ca_files(container))
+        return sha256("\0".join(certs).encode()).hexdigest()
+
+    def _read_trust_marker(self, container: Container) -> Optional[str]:
+        try:
+            return container.pull(cast(str, self._trust_marker_path)).read()
+        except PathError:
+            return None
+
+    def _restart_pebble(self, container: Container) -> None:
+        """Make Kubernetes restart the container, which starts a Pebble with a fresh CA pool."""
+        logger.warning("The CAs changed after Pebble's first https request: restarting Pebble")
+        try:
+            container.exec(["sh", "-c", "kill -TERM 1"], timeout=10).wait()
+        except Exception:
+            # Pebble may die before it replies; that is the expected outcome.
+            logger.debug("Pebble went away while being restarted", exc_info=True)
 
     def is_ready(self, relation: Optional[Relation] = None):
         """Check if the relation is active and healthy."""
