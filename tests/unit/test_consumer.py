@@ -126,6 +126,27 @@ def test_multiple_provider_units_related(consumer_context):
             assert endpoint_dict["url"].startswith("http://")
 
 
+def test_multiple_provider_units_with_same_url_are_deduplicated(consumer_context):
+    """Test that scaled provider units publishing the same URL yield a single endpoint."""
+    # GIVEN 3 provider units of a scaled Loki publish the same URL
+    logging_rel = Relation(
+        "logging",
+        remote_app_name="loki",
+        remote_units_data={
+            0: {"endpoint": json.dumps({"url": "http://10.1.2.3:3100/loki/api/v1/push"})},
+            1: {"endpoint": json.dumps({"url": "http://10.1.2.3:3100/loki/api/v1/push"})},
+            2: {"endpoint": json.dumps({"url": "http://10.1.2.3:3100/loki/api/v1/push"})},
+        },
+    )
+    state = State(leader=True, relations=[logging_rel])
+    with consumer_context(consumer_context.on.relation_changed(logging_rel), state) as mgr:
+        charm = mgr.charm
+        # THEN only a single endpoint is returned
+        assert charm.loki_consumer.loki_endpoints == [
+            {"url": "http://10.1.2.3:3100/loki/api/v1/push"}
+        ]
+
+
 def test_on_upgrade_charm_endpoint_joined_event_fired_for_leader(consumer_context):
     """Test that endpoint_joined event fires for leader."""
     logging_rel = Relation(
