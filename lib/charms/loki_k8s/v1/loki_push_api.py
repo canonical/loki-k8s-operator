@@ -381,7 +381,8 @@ from charms.loki_k8s.v1.loki_push_api import LogForwarder
 ```
 
 The `LogForwarder` by default will observe relation events on the `logging` endpoint and
-enable/disable log forwarding automatically.
+enable/disable log forwarding automatically. On `upgrade-charm`, and on any `refresh_event`
+events, it also reconciles the log targets and republishes the alert rules.
 Next, modify the `metadata.yaml` file to add:
 
 The `log-forwarding` relation in the `requires` section:
@@ -563,7 +564,7 @@ LIBAPI = 1
 
 # Increment this PATCH version before using `charmcraft publish-lib` or reset
 # to 0 if you are raising the major API version
-LIBPATCH = 35
+LIBPATCH = 36
 
 PYDEPS = ["cosl"]
 
@@ -2702,12 +2703,13 @@ class LogForwarder(ConsumerBase):
         self.framework.observe(on.relation_changed, self._update_logging)
         self.framework.observe(on.relation_departed, self._update_logging)
         self.framework.observe(on.relation_broken, self._update_logging)
+        self.framework.observe(self._charm.on.upgrade_charm, self._on_refresh)
 
         if refresh_event:
             if not isinstance(refresh_event, list):
                 refresh_event = [refresh_event]
             for ev in refresh_event:
-                self.framework.observe(ev, self._update_logging)
+                self.framework.observe(ev, self._on_refresh)
 
         for container_name in self._charm.meta.containers.keys():
             snake_case_container_name = container_name.replace("-", "_")
@@ -2725,6 +2727,22 @@ class LogForwarder(ConsumerBase):
 
     def _update_logging(self, event: RelationEvent):
         """Update the log forwarding to match the active Loki endpoints."""
+        self._reconcile_containers()
+        self._handle_alert_rules(event.relation)
+
+    def _on_refresh(self, _: HookEvent):
+        """Reconcile the log targets and republish the alert rules to all logging relations.
+
+        This handles charm upgrades and the ``refresh_event`` events, which aren't necessarily
+        relation events, so that a new charm revision applies its log targets and alert rules
+        without waiting for a relation event.
+        """
+        self._reconcile_containers()
+        for relation in self._charm.model.relations[self._relation_name]:
+            self._handle_alert_rules(relation)
+
+    def _reconcile_containers(self):
+        """Update the log targets of all connectable containers to the active Loki endpoints."""
         loki_endpoints = self._retrieve_endpoints_from_relation()
         if not loki_endpoints:
             logger.warning("No Loki endpoints available")
@@ -2735,8 +2753,6 @@ class LogForwarder(ConsumerBase):
                 # endpoints that went away on relation-departed/relation-broken.
                 self._update_endpoints(container, loki_endpoints)
             # else: `_update_endpoints` will be called on pebble-ready anyway.
-
-        self._handle_alert_rules(event.relation)
 
     def _retrieve_endpoints_from_relation(self) -> dict:
         loki_endpoints = {}
