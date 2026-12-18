@@ -4,16 +4,11 @@
 import json
 
 import pytest
-from charms.loki_k8s.v1.loki_push_api import (
-    LogForwarder,
-    _PebbleLogClient,
-    https_log_target_in_use,
-    restart_pebble,
-)
+from charms.loki_k8s.v1.loki_push_api import LogForwarder, _PebbleLogClient, watch_cas
 from ops import pebble
 from ops.charm import CharmBase
-from ops.testing import Context, Exec
-from scenario import Container, Relation, State
+from ops.testing import Context
+from scenario import Container, Mount, Relation, State
 
 FAKE_CHARM_META = {
     "name": "fake-charm",
@@ -192,55 +187,117 @@ def test_a_loki_moving_from_http_to_https_gets_a_new_log_target(log_forwarder_co
     assert targets["loki/0"]["services"] == ["-all"]
 
 
+CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+
+
+def _cert(name: str) -> str:
+    return f"-----BEGIN CERTIFICATE-----\n{name}\n-----END CERTIFICATE-----\n"
+
+
+OLD_CAS = _cert("a") + _cert("b")
+
+
+def _target(scheme: str, services=("all",)) -> dict:
+    return {
+        "override": "replace",
+        "type": "loki",
+        "location": _loki_url(scheme),
+        "services": list(services),
+    }
+
+
+def _consumer_with_ca_bundle(tmp_path, targets: dict, bundle=None) -> Container:
+    """A consumer with log targets, and `bundle` as its CA bundle (none if None)."""
+    mounts = {}
+    if bundle is not None:
+        source = tmp_path / "ca-certificates.crt"
+        source.write_text(bundle)
+        mounts = {"bundle": Mount(location=CA_BUNDLE, source=source)}
+    return Container(
+        "consumer",
+        can_connect=True,
+        layers={"consumer-log-forwarding": pebble.Layer({"log-targets": targets})},
+        mounts=mounts,
+    )
+
+
+def _installing_cas(context, container: Container, event: str, new_bundle: str, fail=False):
+    """Run `watch_cas` around an installation that leaves `new_bundle`; return its outcome."""
+    event = (
+        context.on.pebble_ready(container)
+        if event == "pebble_ready"
+        else context.on.update_status()
+    )
+    with context(event, State(containers=[container])) as mgr:
+        workload = mgr.charm.unit.get_container("consumer")
+        try:
+            with watch_cas(workload) as cas:
+                workload.push(CA_BUNDLE, new_bundle, make_dirs=True)
+                if fail:
+                    raise RuntimeError("the installation failed halfway")
+        except RuntimeError:
+            pass
+        return cas
+
+
 @pytest.mark.parametrize(
-    "targets, expected",
+    "targets, event, new_bundle, expected",
     [
-        ({}, False),
-        ({"a": {"location": _loki_url("http"), "services": ["all"]}}, False),
-        ({"a": {"location": _loki_url("https"), "services": ["all"]}}, True),
-        # A disabled target does not forward, so Pebble has not used it.
-        ({"a": {"location": _loki_url("https"), "services": ["-all"]}}, False),
-        (
-            {
-                "a": {"location": _loki_url("https"), "services": ["-all"]},
-                "b": {"location": _loki_url("http"), "services": ["all"]},
-            },
-            False,
-        ),
-        (
-            {
-                "a": {"location": _loki_url("https"), "services": ["-all"]},
-                "b": {"location": _loki_url("https"), "services": ["all"]},
-            },
-            True,
-        ),
+        # The CAs changed while Pebble forwards over https: it may hold a stale CA pool.
+        ({"t": _target("https")}, "update_status", OLD_CAS + _cert("c"), True),
+        ({"t": _target("https")}, "update_status", _cert("a"), True),
+        # The CAs did not change: not even when they come in another order, or with other spacing.
+        ({"t": _target("https")}, "update_status", OLD_CAS, False),
+        ({"t": _target("https")}, "update_status", _cert("b") + "\n# x\n" + _cert("a"), False),
+        # Nothing pushed over https yet: Pebble has not loaded any CA.
+        ({"t": _target("http")}, "update_status", OLD_CAS + _cert("c"), False),
+        ({}, "update_status", OLD_CAS + _cert("c"), False),
+        # A disabled https target does not forward: Pebble has not used it.
+        ({"t": _target("https", ["-all"])}, "update_status", OLD_CAS + _cert("c"), False),
+        # Pebble has just started: it has not loaded the CAs, whatever the plan says.
+        ({"t": _target("https")}, "pebble_ready", OLD_CAS + _cert("c"), False),
     ],
 )
-def test_https_log_target_in_use(log_forwarder_context, targets, expected):
-    """Only an enabled target that pushes over https can have made Pebble load its CAs."""
-    targets = {
-        name: {"override": "replace", "type": "loki", **target} for name, target in targets.items()
-    }
-    state = State(containers=[_consumer_with_targets(targets)], planned_units=1)
+def test_watch_cas_tells_when_pebble_holds_a_stale_ca_pool(
+    log_forwarder_context, tmp_path, targets, event, new_bundle, expected
+):
+    # GIVEN a consumer with a CA bundle and log targets
+    container = _consumer_with_ca_bundle(tmp_path, targets, OLD_CAS)
 
+    # WHEN the charm installs CAs inside `watch_cas`
+    cas = _installing_cas(log_forwarder_context, container, event, new_bundle)
+
+    # THEN a restart is required only if Pebble may have loaded the CAs that changed
+    assert cas.pebble_restart_required is expected
+
+
+def test_watch_cas_reports_a_change_even_if_the_installation_fails(
+    log_forwarder_context, tmp_path
+):
+    # GIVEN a consumer forwarding over https
+    container = _consumer_with_ca_bundle(tmp_path, {"t": _target("https")}, OLD_CAS)
+
+    # WHEN the installation changes the CAs and then fails
+    cas = _installing_cas(
+        log_forwarder_context, container, "update_status", OLD_CAS + _cert("c"), fail=True
+    )
+
+    # THEN the change is not lost: the charm can still restart Pebble
+    assert cas.pebble_restart_required is True
+
+
+def test_watch_cas_does_not_require_a_restart_when_the_bundle_cannot_be_read(
+    log_forwarder_context, tmp_path
+):
+    # GIVEN a consumer forwarding over https, whose image has no CA bundle
+    container = _consumer_with_ca_bundle(tmp_path, {"t": _target("https")}, bundle=None)
+    state = State(containers=[container])
+
+    # WHEN the charm watches a bundle that is never written
     with log_forwarder_context(log_forwarder_context.on.update_status(), state) as mgr:
-        container = mgr.charm.unit.get_container("consumer")
-        assert https_log_target_in_use(container) is expected
+        workload = mgr.charm.unit.get_container("consumer")
+        with watch_cas(workload) as cas:
+            pass
 
-
-def test_restart_pebble_terminates_pebble_and_tolerates_it_dying():
-    """Pebble is PID 1: the container restarts, and the call must not fail when Pebble dies."""
-    # GIVEN a workload where the command to terminate Pebble exits with an error,
-    # as it does when Pebble is gone before it can reply
-    kill = Exec(["sh", "-c", "kill -TERM 1"], return_code=137)
-    container = Container("consumer", can_connect=True, execs={kill})
-    context = Context(FakeCharm, meta=FAKE_CHARM_META)
-
-    # WHEN the charm restarts Pebble
-    with context(context.on.update_status(), State(containers=[container])) as mgr:
-        restart_pebble(mgr.charm.unit.get_container("consumer"))
-
-    # THEN PID 1 was sent SIGTERM through a shell
-    assert [call.command for call in context.exec_history["consumer"]] == [
-        ["sh", "-c", "kill -TERM 1"]
-    ]
+    # THEN nothing is reported
+    assert cas.pebble_restart_required is False
