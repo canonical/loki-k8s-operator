@@ -230,6 +230,7 @@ def _installing_cas(context, container: Container, event: str, new_bundle: str, 
     )
     with context(event, State(containers=[container])) as mgr:
         workload = mgr.charm.unit.get_container("consumer")
+        cas = None
         try:
             with watch_cas(workload) as cas:
                 workload.push(CA_BUNDLE, new_bundle, make_dirs=True)
@@ -237,6 +238,7 @@ def _installing_cas(context, container: Container, event: str, new_bundle: str, 
                     raise RuntimeError("the installation failed halfway")
         except RuntimeError:
             pass
+        assert cas is not None
         return cas
 
 
