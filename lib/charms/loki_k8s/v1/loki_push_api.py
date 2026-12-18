@@ -397,6 +397,42 @@ Once the LogForwader class is implemented in your charm and the relation (implem
 each workload container the charm has access to, to configure Pebble's log forwarding
 feature and start sending logs to Loki.
 
+### Forwarding to a Loki that serves TLS
+
+Pebble builds a log target's client once, and loads the system CAs at its first https request.
+
+- A Loki that moves from http to https is handled by the library: the log targets are named
+  after the URL they forward to, so a new URL gets a new target. Nothing to do in the charm.
+- A change of the CAs in the workload after Pebble's first https request needs a restart of
+  Pebble, which the charm does: only the charm knows how to restart its workload. If the charm
+  installs CAs in the workload (e.g. with `CertificateTransferRequires` and
+  `update-ca-certificates`), wrap that installation in `watch_cas(container)`, a function of
+  the library that does not depend on `LogForwarder`.
+  When the block ends, `pebble_restart_required` tells whether the CAs changed after Pebble
+  may have loaded them: the CA bundle differs, an enabled log target pushes over https, and
+  the hook is not the `pebble-ready` of the container (Pebble has just started).
+
+```python
+      from charms.loki_k8s.v1.loki_push_api import LogForwarder, watch_cas
+
+      self._log_forwarder = LogForwarder(self, relation_name="logging")
+      ...
+      with watch_cas(container) as cas:
+          install_cas_and_run_update_ca_certificates(container)
+      if cas.pebble_restart_required:
+          kill_pebble(container)  # `kill -TERM 1`; Pebble is PID 1, so ignore the exec error
+          return  # Kubernetes restarts the container and `pebble-ready` brings the unit up to date
+```
+
+`watch_cas` reads the bundle at `/etc/ssl/certs/ca-certificates.crt` by default: pass
+`ca_bundle_path` if the workload image keeps it elsewhere. It stores nothing, so it only sees
+changes made inside the `with` block: keep the block tight around the installation, and put
+every installation of CAs in the workload behind it. Restarting Pebble this way needs `sh` and
+`kill` in the workload image, and kills PID 1 of the container.
+
+! This is a workaround: remove `watch_cas` and the restart once the Pebble version that Juju
+provides reloads its CAs.
+
 ## Alerting Rules
 
 This charm library also supports gathering alerting rules from all related Loki client
@@ -525,12 +561,14 @@ import platform
 import re
 import socket
 import warnings
+from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 from gzip import GzipFile
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Dict, Final, List, Mapping, Optional, Tuple, Union, cast
+from typing import Any, Dict, Final, Iterator, List, Mapping, Optional, Tuple, Union, cast
 from urllib import request
 from urllib.error import URLError
 
@@ -563,7 +601,7 @@ LIBAPI = 1
 
 # Increment this PATCH version before using `charmcraft publish-lib` or reset
 # to 0 if you are raising the major API version
-LIBPATCH = 35
+LIBPATCH = 36
 
 PYDEPS = ["cosl"]
 
@@ -573,6 +611,7 @@ RELATION_INTERFACE_NAME = "loki_push_api"
 DEFAULT_RELATION_NAME = "logging"
 DEFAULT_ALERT_RULES_RELATIVE_PATH = "./src/loki_alert_rules"
 DEFAULT_LOG_PROXY_RELATION_NAME = "log-proxy"
+DEFAULT_CA_BUNDLE_PATH = "/etc/ssl/certs/ca-certificates.crt"
 
 PROMTAIL_BASE_URL = "https://github.com/canonical/loki-k8s-operator/releases/download"
 # To update Promtail version you only need to change the PROMTAIL_VERSION and
@@ -2668,6 +2707,95 @@ class _PebbleLogClient:
         container.add_layer(f"{container.name}-log-forwarding", layer, combine=True)
 
 
+def _https_log_target_in_use(container: Container) -> bool:
+    """Whether Pebble in `container` has an enabled log target that pushes over https."""
+    log_targets = container.get_plan().to_dict().get("log-targets", {})
+    return any(
+        "-all" not in target.get("services", [])
+        and target.get("location", "").startswith("https://")
+        for target in log_targets.values()
+    )
+
+
+def _ca_fingerprint(container: Container, ca_bundle_path: str) -> str:
+    """Fingerprint of the certificates in the CA bundle at `ca_bundle_path`; empty if unreadable.
+
+    Only the certificates count, sorted: whitespace, comments and their order do not.
+    """
+    try:
+        bundle = container.pull(ca_bundle_path).read()
+    except (PathError, ProtocolError, APIError):
+        return ""
+    certs = re.findall(
+        r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", bundle, re.DOTALL
+    )
+    return sha256("\n".join(sorted(cert.strip() for cert in certs)).encode()).hexdigest()
+
+
+def _pebble_just_started(container: Container) -> bool:
+    """Whether the current hook is the `pebble-ready` of `container`.
+
+    Read from the environment of the hook, so that it does not depend on the order in which
+    the charm and the library observe `pebble-ready`.
+    """
+    dispatch_path = os.environ.get("JUJU_DISPATCH_PATH", "")
+    return (
+        dispatch_path.replace("-", "_").endswith("_pebble_ready")
+        and os.environ.get("JUJU_WORKLOAD_NAME") == container.name
+    )
+
+
+@dataclass
+class CaWatch:
+    """The outcome of `watch_cas`, set when its `with` block ends."""
+
+    pebble_restart_required: bool = False
+    """Whether the CAs changed after Pebble may have loaded its CA pool."""
+
+
+@contextmanager
+def watch_cas(
+    container: Container, ca_bundle_path: str = DEFAULT_CA_BUNDLE_PATH
+) -> Iterator[CaWatch]:
+    """Tell whether the CAs installed in the workload changed after Pebble loaded them.
+
+    Independent of `LogForwarder`: a charm that installs no CAs in the workload never needs it.
+
+    Pebble loads the system CAs once, at its first https request, and never again. Wrap the
+    code of the charm that installs the CAs in the workload (and runs `update-ca-certificates`
+    or equivalent) in this context manager. When it ends, `pebble_restart_required` is set if
+    the CA bundle changed, an enabled log target pushes over https (so Pebble may have loaded
+    the CAs already) and this hook is not the `pebble-ready` of `container` (Pebble has just
+    started, so it has not loaded them yet). Restarting Pebble is up to the charm.
+
+    Nothing is stored: only changes made inside the `with` block are seen, so keep it tight
+    around the CA installation.
+
+    ! Remove this workaround once the Pebble version that Juju provides reloads its CAs.
+
+    Args:
+        container: the workload container whose Pebble forwards the logs.
+        ca_bundle_path: path in `container` of the bundle that Pebble loads as its system CAs.
+    """
+    watch = CaWatch()
+    before = _ca_fingerprint(container, ca_bundle_path)
+    try:
+        yield watch
+    finally:
+        after = _ca_fingerprint(container, ca_bundle_path)
+        if not after:
+            logger.warning(
+                "Cannot read %s in %s: a change of the CAs will not be detected",
+                ca_bundle_path,
+                container.name,
+            )
+        watch.pebble_restart_required = (
+            after != before
+            and not _pebble_just_started(container)
+            and _https_log_target_in_use(container)
+        )
+
+
 class LogForwarder(ConsumerBase):
     """Forward the standard outputs of all workloads operated by a charm to one or multiple Loki endpoints.
 
@@ -2745,7 +2873,12 @@ class LogForwarder(ConsumerBase):
         for relation in self._charm.model.relations[self._relation_name]:
             loki_endpoints.update(self._fetch_endpoints(relation))
 
-        return loki_endpoints
+        # Pebble builds the client of a log target once, so a URL change (e.g. http -> https)
+        # needs a new target name. The old target is disabled by `disable_inactive_endpoints`.
+        return {
+            f"{unit}-{sha256(url.encode()).hexdigest()[:8]}": url
+            for unit, url in loki_endpoints.items()
+        }
 
     def _update_endpoints(self, container: Container, loki_endpoints: dict):
         _PebbleLogClient.disable_inactive_endpoints(
